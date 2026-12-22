@@ -82,7 +82,7 @@ async function createOptions(): Promise<MainOptions> {
         string: true,
         default: '',
         description:
-          'Directory with local copies of remote resources, laid out as <host><path>. Requests to other hosts than Storybook are served from it.',
+          'Directory with local copies of remote resources, laid out as <host><path>. GET requests to other hosts than Storybook are served from it.',
       },
       failOnRemoteRequest: {
         boolean: true,
@@ -93,7 +93,8 @@ async function createOptions(): Promise<MainOptions> {
         array: true,
         string: true,
         default: [],
-        description: 'Host that may still be requested from the network.',
+        description:
+          'Host that may still be requested from the network, with a port (example.com:8080) or without (any port).',
       },
       serverCmd: { string: true, default: '', description: 'Command line to launch Storybook server.' },
       serverTimeout: { number: true, default: 60_000, description: 'Timeout [msec] for starting Storybook server.' },

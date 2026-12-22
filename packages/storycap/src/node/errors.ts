@@ -30,10 +30,15 @@ export class StoryRenderError extends Error {
 export class RemoteRequestError extends Error {
   name = 'RemoteRequestError';
 
-  constructor(urlsByStory: Map<string, Set<string>>) {
+  /**
+   *
+   * @param urlsBySource - URLs by the name of the story, or `preview` for those requested before the first story.
+   *
+   **/
+  constructor(urlsBySource: Map<string, Set<string>>) {
     super();
-    this.message = `${urlsByStory.size} ${urlsByStory.size === 1 ? 'story' : 'stories'} requested remote URLs without fixture:\n${[
-      ...urlsByStory,
+    this.message = `Remote URLs without fixture were requested (the story is approximate, a late request is listed under the next one):\n${[
+      ...urlsBySource,
     ]
       .map(([name, urls]) => `  - ${name}: ${[...urls].join(', ')}`)
       .join('\n')}`;
