@@ -164,6 +164,10 @@ export class CapturingBrowser extends StoryPreviewBrowser {
     await this.expose();
     await this.addStyles();
     this.resourceWatcher = new ResourceWatcher(this.page).init();
+    if (this.opt.failOnRemoteRequest) {
+      // Let the preview request its remote resources now, so they are not reported for the first story.
+      await this.page.waitForNetworkIdle({ idleTime: 500, timeout: 5000 }).catch(() => {});
+    }
     return this;
   }
 

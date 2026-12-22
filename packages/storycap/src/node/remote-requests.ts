@@ -30,7 +30,7 @@ export interface RemoteRequestOptions {
   remoteFixturesDir: string;
   /** Whether requests to other hosts without a fixture are aborted and reported, instead of passed through. */
   failOnRemoteRequest: boolean;
-  /** Hosts that may still be requested from the network. */
+  /** Hosts that may still be requested from the network, with a port (`example.com:8080`) or without (any port). */
   allowRemoteHosts: string[];
 }
 
@@ -85,6 +85,7 @@ async function isFile(filePath: string) {
  *
  * Finds the fixture file for a remote URL. A URL without an extension also matches a fixture with one added, e.g.
  * `fonts.googleapis.com/css2.css` for `https://fonts.googleapis.com/css2?family=...`, which sets its content type.
+ * If there are several, the alphabetically first one is used.
  *
  **/
 export async function findFixture(fixturesDir: string, url: URL) {
@@ -96,8 +97,12 @@ export async function findFixture(fixturesDir: string, url: URL) {
   const dir = path.dirname(fixturePath);
   const base = path.basename(fixturePath);
   const entries = await fs.readdir(dir).catch(() => [] as string[]);
-  const match = entries.find(entry => path.parse(entry).name === base && contentTypeForFixture(entry));
+  const match = entries.sort().find(entry => path.parse(entry).name === base && contentTypeForFixture(entry));
   return match ? path.join(dir, match) : null;
+}
+
+function withoutQuery(url: string) {
+  return url.replace(/[?#].*$/, '');
 }
 
 /**
@@ -119,12 +124,14 @@ type RequestResolution = { action: 'continue' } | { action: 'respond'; fixturePa
  * page's requests itself, e.g. MSW's, fetches the ones it does not mock from the worker, where the page's interception
  * does not see them.
  *
- * Enabling request interception disables the page's cache, so local requests are repeated for every story.
+ * Puppeteer keeps the browser cache enabled while it intercepts requests, so cached local files are not loaded again
+ * for every story.
  *
  **/
 export class RemoteRequestInterceptor {
   private unmappedUrls = new Set<string>();
   private readonly warnedUrls = new Set<string>();
+  private readonly fixturePaths = new Map<string, Promise<string | null>>();
   private readonly localHost: string;
 
   constructor(
@@ -152,8 +159,11 @@ export class RemoteRequestInterceptor {
     await this.page.setRequestInterception(true);
     this.page.on('request', request => {
       this.handlePageRequest(request).catch(error => {
-        this.logger.debug('Could not handle request:', request.url(), error);
-        if (!request.isInterceptResolutionHandled()) request.continue().catch(() => {});
+        const block = this.shouldBlock(request.url());
+        this.logHandlingError(request.url(), error, block);
+        if (block) this.recordUnmappedUrl(request.url());
+        if (request.isInterceptResolutionHandled()) return;
+        (block ? request.abort('blockedbyclient') : request.continue()).catch(() => {});
       });
     });
     return this;
@@ -192,8 +202,18 @@ export class RemoteRequestInterceptor {
     const session = await target.createCDPSession();
     session.on('Fetch.requestPaused', event => {
       this.handleServiceWorkerRequest(session, event).catch(error => {
-        this.logger.debug('Could not handle service worker request:', event.request.url, error);
-        session.send('Fetch.continueRequest', { requestId: event.requestId }).catch(() => {});
+        const { requestId, request } = event;
+        const block = this.shouldBlock(request.url);
+        this.logHandlingError(request.url, error, block);
+        if (!block) {
+          session.send('Fetch.continueRequest', { requestId }).catch(() => {});
+          return;
+        }
+        // If this fails too, the worker or the request is gone, so there is nothing to report.
+        session.send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }).then(
+          () => this.recordUnmappedUrl(request.url),
+          () => {},
+        );
       });
     });
     await session.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
@@ -227,22 +247,61 @@ export class RemoteRequestInterceptor {
    **/
   private async resolve(requestUrl: string, method: string): Promise<RequestResolution> {
     const url = new URL(requestUrl);
-    const isRemote = (url.protocol === 'http:' || url.protocol === 'https:') && url.host !== this.localHost;
-    if (!isRemote || this.opt.allowRemoteHosts.includes(url.hostname)) return { action: 'continue' };
+    if (!this.needsFixture(url)) return { action: 'continue' };
 
-    const fixturePath =
-      this.opt.remoteFixturesDir && method === 'GET' ? await findFixture(this.opt.remoteFixturesDir, url) : null;
+    const fixturePath = this.opt.remoteFixturesDir && method === 'GET' ? await this.findFixtureOnce(url) : null;
     if (fixturePath) return { action: 'respond', fixturePath };
 
-    const urlWithoutQuery = `${url.origin}${url.pathname}`;
     if (this.opt.failOnRemoteRequest) {
-      this.unmappedUrls.add(urlWithoutQuery);
+      this.recordUnmappedUrl(requestUrl);
       return { action: 'block' };
     }
+    const urlWithoutQuery = withoutQuery(requestUrl);
     if (!this.warnedUrls.has(urlWithoutQuery)) {
       this.warnedUrls.add(urlWithoutQuery);
       this.logger.warn(`Remote request without fixture: ${this.logger.color.yellow(urlWithoutQuery)}`);
     }
     return { action: 'continue' };
+  }
+
+  /**
+   *
+   * Returns whether a URL is on another host than Storybook, and that host is not allowed.
+   *
+   **/
+  private needsFixture(url: URL) {
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.host === this.localHost) return false;
+    // `url.host` leaves out the default port of the protocol
+    const port = url.port || (url.protocol === 'https:' ? '443' : '80');
+    const names = [url.hostname, `${url.hostname}:${port}`];
+    return !names.some(name => this.opt.allowRemoteHosts.includes(name));
+  }
+
+  /**
+   *
+   * Returns whether a request that could not be handled must be blocked, because it would reach a remote host.
+   *
+   **/
+  private shouldBlock(requestUrl: string) {
+    return this.opt.failOnRemoteRequest && (!URL.canParse(requestUrl) || this.needsFixture(new URL(requestUrl)));
+  }
+
+  private recordUnmappedUrl(requestUrl: string) {
+    this.unmappedUrls.add(withoutQuery(requestUrl));
+  }
+
+  private logHandlingError(requestUrl: string, error: unknown, blocked: boolean) {
+    if (blocked) this.logger.error(`Blocked remote request that could not be handled: ${requestUrl}`, error);
+    else this.logger.debug('Could not handle request:', requestUrl, error);
+  }
+
+  private findFixtureOnce(url: URL) {
+    const key = `${url.hostname}${url.pathname}`;
+    let fixturePath = this.fixturePaths.get(key);
+    if (!fixturePath) {
+      fixturePath = findFixture(this.opt.remoteFixturesDir, url);
+      this.fixturePaths.set(key, fixturePath);
+    }
+    return fixturePath;
   }
 }
